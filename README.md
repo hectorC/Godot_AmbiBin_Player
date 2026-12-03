@@ -24,7 +24,7 @@ Select `AmbisonicPlayer` in the scene and open **SAF Decoding** in the Inspector
 
 Leave **SOFA HRIR** empty to use SAF's bundled KEMAR HRIRs. To use a custom set:
 
-1. Enable **Godot AmbiBin Player SOFA Importer** in **Project > Project Settings > Plugins**. The demo already enables it.
+1. Enable **Godot AmbiBin Player SOFA Importer** in **Project > Project Settings > Addons > Plugins**. This also makes `AmbisonicPlayer` available in **Add Child Node**. The demo already enables it.
 2. Copy a `.sofa` file into the project. Godot imports it as a **SOFA HRIR** resource.
 3. Assign the imported resource to **SOFA HRIR** on the player and start or restart playback.
 
