@@ -92,6 +92,18 @@ func _mix_decoder_settings(stream: AmbisonicStream, method: int, max_re: bool,
 	return frames
 
 
+func _mix_translation(stream: AmbisonicStream, offset: Vector3, rolloff: float) -> PackedVector2Array:
+	stream.set_soundfield_translation(offset, rolloff)
+	var playback := stream.instantiate_playback()
+	if playback == null:
+		_check(false, "Could not instantiate translation test playback.")
+		return PackedVector2Array()
+	playback.start()
+	var frames := playback.mix_audio(1.0, 14099)
+	playback.stop()
+	return frames
+
+
 func _run() -> void:
 	if not ClassDB.class_exists("AmbisonicStream"):
 		_check(false, "AmbisonicStream GDExtension class was not registered.")
@@ -164,6 +176,21 @@ func _run() -> void:
 			[order, (Time.get_ticks_usec() - started_at) / 1000.0])
 		_check(energy.length() > 0.1 and energy.is_finite(), "Invalid stereo output for order %d." % order)
 		higher_mix.stop()
+		if order == 5:
+			var neutral := _mix_translation(higher, Vector3.ZERO, 0.0)
+			var right_energy := _energy(_mix_translation(higher, Vector3.LEFT * 4.0, 0.0))
+			var rolled_off := _energy(_mix_translation(higher, Vector3.LEFT * 4.0, 6.0))
+			_check(right_energy.y > 2.0 * right_energy.x and right_energy.x > 0.001,
+				"A front burst did not move right when the listener moved left.")
+			_check(rolled_off.is_finite() and rolled_off.length() > 0.001 and rolled_off.length() < right_energy.length() * 0.3,
+				"Distance rolloff did not attenuate the translated soundfield.")
+			var near_centre := _mix_translation(higher, Vector3(0.00001, 0.00001, 0.00001), 0.0)
+			var difference := 0.0
+			for frame in range(neutral.size()):
+				difference += neutral[frame].distance_squared_to(near_centre[frame])
+			_check(difference < 1e-6 * _energy(neutral).length(), "The translation jumps at the centre.")
+			_check(_mix_translation(higher, Vector3.ZERO, 6.0) == neutral,
+				"Returning to the centre did not restore the exact original soundfield.")
 
 	var scene := (load(DEMO) as PackedScene).instantiate()
 	root.add_child(scene)
@@ -233,6 +260,20 @@ func _run() -> void:
 	print("Fifth-order live turn: ", higher_frames.size(), " captured frames, energy ", higher_right)
 	_check(higher_right.y > 2.0 * higher_right.x and higher_right.x > 0.001,
 		"Fifth-order playback did not follow a live left turn.")
+	autoplay_player.stop()
+	await create_timer(0.08).timeout
+	higher_yaw.value = 0
+	autoplay_player.scene_anchor = reopened as Node3D
+	autoplay_player.translation_enabled = true
+	autoplay_player.translation_rolloff_db = 0.0
+	var camera := reopened.get_node("Camera3D") as Camera3D
+	_check(autoplay_player.play(), "Could not start the soundfield translation demo.")
+	capture.clear_buffer()
+	camera.position = Vector3.RIGHT * autoplay_player.scene_radius * 4.0
+	var translated_left := _energy(await _capture_first_burst(capture))
+	print("Live translation ear energies: ", translated_left)
+	_check(translated_left.x > 2.0 * translated_left.y and translated_left.y > 0.001,
+		"The first burst did not move left when the camera moved right without turning.")
 	autoplay_player.stop()
 	reopened.queue_free()
 	await create_timer(0.08).timeout

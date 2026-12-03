@@ -6,6 +6,8 @@ Input files must be 48 kHz ambiX WAVs (ACN/SN3D), with 4, 9, 16, 25, or 36 chann
 
 To use custom HRIRs, import a SimpleFreeFieldHRIR `.sofa` file and assign it to **SOFA HRIR** in the player's **SAF Decoding** group. Start or restart playback to apply decoder changes.
 
+For position-dependent perspective, enable **Soundfield Translation > Translation Enabled** and assign a `Node3D` to **Scene Anchor**. **Scene Radius** sets the assumed source distance, and **Translation Rolloff dB** controls the level change per doubling of distance. Move the listener camera to hear the effect. At the anchor, the original soundfield passes through to the decoder.
+
 [Project source and support](https://github.com/hectorC/Godot_AmbiBin_Player)
 
 See [LICENSE](LICENSE) and [third-party notices](LICENSES.md).

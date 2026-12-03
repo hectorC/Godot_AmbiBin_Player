@@ -33,6 +33,16 @@ var hrir_preprocessing := 1
 ## Leave empty for the bundled KEMAR HRIRs. Assign an imported SOFA resource to use custom HRIRs.
 @export var sofa_hrir: SofaHrir
 
+@export_group("Soundfield Translation")
+## Move the listening position through an approximate spherical soundfield.
+@export var translation_enabled := false
+## World position of the recording centre. Its orientation and scale are ignored.
+@export var scene_anchor: Node3D
+## Assumed distance, in Godot units, from the centre to the recorded sources.
+@export_range(0.01, 100.0, 0.01, "or_greater") var scene_radius := 5.0
+## Level lost per doubling of a virtual source's distance. Set to zero for direction changes only.
+@export_range(0.0, 12.0, 0.1, "suffix:dB") var translation_rolloff_db := 6.0
+
 var playback_position: float:
 	get:
 		return _player.get_playback_position() if is_instance_valid(_player) else 0.0
@@ -118,6 +128,12 @@ func _process(_delta: float) -> void:
 
 func _update_listener() -> void:
 	var camera := listener if is_instance_valid(listener) else get_viewport().get_camera_3d()
+	var offset := Vector3.ZERO
+	if translation_enabled and is_instance_valid(scene_anchor) and scene_anchor.is_inside_tree() \
+			and camera != null and camera.is_inside_tree() and is_finite(scene_radius) and scene_radius > 0.0:
+		offset = (camera.global_position - scene_anchor.global_position) / scene_radius
+	var rolloff := translation_rolloff_db if is_finite(translation_rolloff_db) else 0.0
+	_stream.set_soundfield_translation(offset if offset.is_finite() else Vector3.ZERO, rolloff)
 	var basis := Basis.IDENTITY
 	if camera != null:
 		basis = camera.global_transform.basis

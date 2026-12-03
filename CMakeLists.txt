@@ -55,7 +55,7 @@ if(WIN32)
     include(cmake/fix_saf_lapacke.cmake)
 endif()
 
-add_library(ambi_decoder STATIC src/ambisonic_decoder.cpp src/temporary_file.cpp)
+add_library(ambi_decoder STATIC src/ambisonic_decoder.cpp src/soundfield_translation.cpp src/temporary_file.cpp)
 target_link_libraries(ambi_decoder PRIVATE saf_example_ambi_bin saf)
 target_include_directories(ambi_decoder SYSTEM PRIVATE
     "${saf_SOURCE_DIR}/framework/modules/saf_sofa_reader/libmysofa")

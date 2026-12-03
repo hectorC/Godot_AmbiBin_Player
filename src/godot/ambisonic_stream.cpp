@@ -1,4 +1,5 @@
 #include "ambisonic_decoder.h"
+#include "soundfield_translation.h"
 #include "wav_io.h"
 
 #include <godot_cpp/classes/audio_stream.hpp>
@@ -54,8 +55,51 @@ struct DecoderConfiguration {
     }
 };
 
+struct TranslationControl {
+    std::atomic<uint64_t> revision{0};
+    std::atomic<bool> identity{true};
+    std::atomic<std::size_t> channel_count{0};
+    std::array<std::atomic<float>, max_ambisonic_channels * max_ambisonic_channels> coefficients{};
+
+    void publish(const SoundfieldMatrix& matrix, std::size_t channels) noexcept
+    {
+        revision.fetch_add(1);
+        identity.store(matrix.identity);
+        channel_count.store(channels);
+        if (!matrix.identity) {
+            for (std::size_t i = 0; i < channels * channels; ++i) {
+                coefficients[i].store(matrix.coefficients[i]);
+            }
+        }
+        revision.fetch_add(1);
+    }
+
+    bool read(SoundfieldMatrix& matrix, std::size_t channels, uint64_t& applied) const noexcept
+    {
+        const auto before = revision.load();
+        if ((before & 1) || before == applied) {
+            return false;
+        }
+        matrix.identity = identity.load();
+        if (!matrix.identity && channel_count.load() != channels) {
+            return false;
+        }
+        if (!matrix.identity) {
+            for (std::size_t i = 0; i < channels * channels; ++i) {
+                matrix.coefficients[i] = coefficients[i].load();
+            }
+        }
+        if (revision.load() != before) {
+            return false;
+        }
+        applied = before;
+        return true;
+    }
+};
+
 struct PlaybackControls {
     std::atomic<bool> loop{false};
+    TranslationControl translation;
 
     // One scene-thread writer, any number of playback readers. A racing reader
     // keeps its last pose for this block instead of retrying on the audio thread.
@@ -102,11 +146,9 @@ public:
         controls_ = std::move(controls);
         block_size_ = AmbisonicDecoder::block_size();
         input_.resize(audio_->channels.size());
-        input_block_.resize(input_.size());
-        for (std::size_t channel = 0; channel < input_.size(); ++channel) {
-            input_block_[channel].resize(block_size_);
-            input_[channel] = input_block_[channel].data();
-        }
+        input_block_.resize(input_.size() * block_size_);
+        translated_block_.resize(input_block_.size());
+        previous_block_.resize(input_block_.size());
         for (std::size_t ear = 0; ear < output_.size(); ++ear) {
             output_block_[ear].resize(block_size_);
             output_[ear] = output_block_[ear].data();
@@ -133,6 +175,9 @@ public:
         }
         started_ = true;
         applied_pose_ = 0;
+        applied_translation_ = 0;
+        translation_.identity = true;
+        first_block_ = true;
         const auto frame_count = audio_->channels.front().size();
         cursor_ = static_cast<std::size_t>(std::clamp(from_pos * sample_rate, 0.0,
                                                       static_cast<double>(frame_count)));
@@ -182,6 +227,33 @@ protected:
     static void _bind_methods() {}
 
 private:
+    const float* translate_block() noexcept
+    {
+        const auto channels = input_.size();
+        const bool changed = controls_->translation.read(next_translation_, channels, applied_translation_);
+        const auto* input = input_block_.data();
+        auto* output = translated_block_.data();
+        if (!changed || first_block_ || (translation_.identity && next_translation_.identity)) {
+            if (changed) {
+                translation_ = next_translation_;
+            }
+            first_block_ = false;
+            return translate_soundfield(translation_, channels, block_size_, input, output);
+        }
+
+        const auto* previous = translate_soundfield(translation_, channels, block_size_, input, previous_block_.data());
+        const auto* next = translate_soundfield(next_translation_, channels, block_size_, input, output);
+        const auto step = 1.0f / static_cast<float>(block_size_);
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            for (std::size_t frame = 0; frame < block_size_; ++frame) {
+                const auto i = channel * block_size_ + frame;
+                output[i] = std::lerp(previous[i], next[i], static_cast<float>(frame + 1) * step);
+            }
+        }
+        translation_ = next_translation_;
+        return output;
+    }
+
     bool render_block() noexcept
     {
         const auto& channels = audio_->channels;
@@ -198,12 +270,12 @@ private:
             }
             if (cursor_ < frame_count) {
                 for (std::size_t channel = 0; channel < input_.size(); ++channel) {
-                    input_block_[channel][block_valid_] = channels[channel][cursor_];
+                    input_block_[channel * block_size_ + block_valid_] = channels[channel][cursor_];
                 }
                 ++cursor_;
             } else if (tail_left_) {
-                for (auto& channel : input_block_) {
-                    channel[block_valid_] = 0;
+                for (std::size_t channel = 0; channel < input_.size(); ++channel) {
+                    input_block_[channel * block_size_ + block_valid_] = 0;
                 }
                 --tail_left_;
             } else {
@@ -214,8 +286,13 @@ private:
         if (!block_valid_) {
             return false;
         }
-        for (auto& channel : input_block_) {
-            std::fill(channel.begin() + block_valid_, channel.end(), 0.0f);
+        for (std::size_t channel = 0; channel < input_.size(); ++channel) {
+            std::fill_n(input_block_.data() + channel * block_size_ + block_valid_,
+                        block_size_ - block_valid_, 0.0f);
+        }
+        const auto* translated = translate_block();
+        for (std::size_t channel = 0; channel < input_.size(); ++channel) {
+            input_[channel] = translated + channel * block_size_;
         }
         controls_->apply_pose(*decoder_, applied_pose_);
         decoder_->process(input_, output_);
@@ -226,13 +303,16 @@ private:
     std::shared_ptr<const PlaybackControls> controls_;
     DecoderConfiguration configuration_;
     std::unique_ptr<AmbisonicDecoder> decoder_;
-    std::vector<std::vector<float>> input_block_;
+    std::vector<float> input_block_, translated_block_, previous_block_;
     std::array<std::vector<float>, stereo_channels> output_block_;
     std::vector<const float*> input_;
     std::array<float*, stereo_channels> output_{};
     std::size_t block_size_ = 0, block_read_ = 0, block_valid_ = 0;
     std::size_t cursor_ = 0, tail_left_ = 0;
     uint64_t applied_pose_ = 0;
+    uint64_t applied_translation_ = 0;
+    SoundfieldMatrix translation_, next_translation_;
+    bool first_block_ = true;
     bool started_ = false;
     std::atomic<int32_t> loop_count_{0};
     std::atomic<std::size_t> position_{0};
@@ -261,6 +341,7 @@ public:
             audio_ = std::make_shared<const AmbisonicAudio>(
                 read_ambisonic_wav({bytes.ptr(), static_cast<std::size_t>(bytes.size())}));
             prepared_decoder_.reset();
+            set_soundfield_translation({}, 0.0f);
             return {};
         } catch (const std::exception& error) {
             return String::utf8(error.what());
@@ -311,6 +392,21 @@ public:
         }
     }
 
+    void set_soundfield_translation(const Vector3& offset, float rolloff_db)
+    {
+        if (!audio_ || !offset.is_finite() || !std::isfinite(rolloff_db)) {
+            return;
+        }
+        const auto rolloff = offset == Vector3{} ? 0.0f : std::clamp(rolloff_db, 0.0f, 12.0f);
+        if (offset == translation_offset_ && rolloff == translation_rolloff_) {
+            return;
+        }
+        const auto matrix = make_soundfield_translation(audio_->order, {offset.x, offset.y, offset.z}, rolloff);
+        controls_->translation.publish(matrix, audio_->channels.size());
+        translation_offset_ = offset;
+        translation_rolloff_ = rolloff;
+    }
+
     double _get_length() const override
     {
         return audio_ ? static_cast<double>(audio_->channels.front().size()) / sample_rate : 0.0;
@@ -343,12 +439,16 @@ protected:
         ClassDB::bind_method(D_METHOD("configure_decoder", "order", "method", "max_re", "diffuse_covariance",
                                       "truncation_eq", "preprocessing", "sofa"), &AmbisonicStream::configure_decoder);
         ClassDB::bind_method(D_METHOD("set_listener_basis", "basis"), &AmbisonicStream::set_listener_basis);
+        ClassDB::bind_method(D_METHOD("set_soundfield_translation", "offset_in_radii", "rolloff_db"),
+                             &AmbisonicStream::set_soundfield_translation);
     }
 
 private:
     std::shared_ptr<const AmbisonicAudio> audio_;
     std::shared_ptr<PlaybackControls> controls_ = std::make_shared<PlaybackControls>();
     DecoderConfiguration configuration_;
+    Vector3 translation_offset_;
+    float translation_rolloff_ = 0.0f;
     mutable std::unique_ptr<AmbisonicDecoder> prepared_decoder_;
 };
 

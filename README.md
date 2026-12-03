@@ -30,6 +30,12 @@ Leave **SOFA HRIR** empty to use SAF's bundled KEMAR HRIRs. To use a custom set:
 
 The scene references the imported resource, so it can travel with the project. Keep the original `.sofa` and its `.import` sidecar in source control. The loader accepts two-receiver `SimpleFreeFieldHRIR` datasets with spherical directions in degrees. Direction- or ear-dependent delays need to be baked into the impulse responses. Playback errors surface through the player's `playback_error` signal and in the demo's status.
 
+## Soundfield translation
+
+Enable **Translation Enabled** in the player's **Soundfield Translation** group. Assign a `Node3D` at the recording centre to **Scene Anchor**, and set **Scene Radius** to the assumed source distance in Godot units. The listener camera's world position steers the perspective, and its orientation controls where the listener faces. **Translation Rolloff dB** sets the broadband level change per doubling of virtual source distance. Set it to zero to hear the direction changes alone.
+
+Try it in the demo by assigning the scene root as the anchor, enabling translation, and moving the camera from outside the radius back toward the centre. Turn on **Loop** to hear the same directional bursts as the perspective changes. At the anchor, the original field passes through to the decoder. The transform assumes a spherical arrangement of sources and approximates their apparent directions and levels. [Kentgens and Jax, *Translation of a Higher-Order Ambisonics Sound Scene by Space Warping*](https://www.iks.rwth-aachen.de/publikationen/publications-detail//kentgens20a/)
+
 ## Standalone renderer
 
 Follow [BUILD.md](BUILD.md) to build and run the smoke tests. To render a recording, run this from the repository root after building:
