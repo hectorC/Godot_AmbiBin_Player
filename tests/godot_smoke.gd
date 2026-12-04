@@ -92,14 +92,14 @@ func _mix_decoder_settings(stream: AmbisonicStream, method: int, max_re: bool,
 	return frames
 
 
-func _mix_translation(stream: AmbisonicStream, offset: Vector3, rolloff: float) -> PackedVector2Array:
-	stream.set_soundfield_translation(offset, rolloff)
+func _mix_translation(stream: AmbisonicStream, toward_anchor: Vector3, strength: float) -> PackedVector2Array:
+	stream.set_soundfield_translation(toward_anchor, strength)
 	var playback := stream.instantiate_playback()
 	if playback == null:
 		_check(false, "Could not instantiate translation test playback.")
 		return PackedVector2Array()
 	playback.start()
-	var frames := playback.mix_audio(1.0, 14099)
+	var frames := playback.mix_audio(1.0, 33000)
 	playback.stop()
 	return frames
 
@@ -178,19 +178,32 @@ func _run() -> void:
 		higher_mix.stop()
 		if order == 5:
 			var neutral := _mix_translation(higher, Vector3.ZERO, 0.0)
-			var right_energy := _energy(_mix_translation(higher, Vector3.LEFT * 4.0, 0.0))
-			var rolled_off := _energy(_mix_translation(higher, Vector3.LEFT * 4.0, 6.0))
+			var full := _mix_translation(higher, Vector3.RIGHT * 8.0, 1.0)
+			var half := _mix_translation(higher, Vector3.RIGHT * 5.0, 0.5)
+			var right_energy := _energy(full.slice(0, 14500))
+			var half_energy := _energy(half.slice(0, 14500))
+			var neutral_energy := _energy(neutral.slice(0, 14500))
 			_check(right_energy.y > 2.0 * right_energy.x and right_energy.x > 0.001,
 				"A front burst did not move right when the listener moved left.")
-			_check(rolled_off.is_finite() and rolled_off.length() > 0.001 and rolled_off.length() < right_energy.length() * 0.3,
-				"Distance rolloff did not attenuate the translated soundfield.")
-			var near_centre := _mix_translation(higher, Vector3(0.00001, 0.00001, 0.00001), 0.0)
+			var half_pan := half_energy.y / maxf(half_energy.x, 1e-12)
+			_check(half_pan > neutral_energy.y / maxf(neutral_energy.x, 1e-12) and
+				half_pan < right_energy.y / right_energy.x, "The partial warp should move the front burst partway.")
+			_check(_mix_translation(higher, Vector3.RIGHT * 16.0, 1.0) == full,
+				"The fully focused soundfield changed when the distance doubled.")
+			_check(_mix_translation(higher, Vector3.RIGHT, 0.0) == neutral,
+				"Zero translation strength changed the original soundfield.")
+			# The first and second bursts have the same waveform but start in different
+			# directions. At full focus they should render the same.
+			var focus_error := 0.0
+			for frame in range(6000, 14500):
+				focus_error += full[frame].distance_squared_to(full[frame + 18000])
+			_check(focus_error < 1e-6 * right_energy.length(),
+				"Different bursts did not converge on one direction at full focus.")
+			var near_inner := _mix_translation(higher, Vector3.RIGHT, 0.00001)
 			var difference := 0.0
 			for frame in range(neutral.size()):
-				difference += neutral[frame].distance_squared_to(near_centre[frame])
-			_check(difference < 1e-6 * _energy(neutral).length(), "The translation jumps at the centre.")
-			_check(_mix_translation(higher, Vector3.ZERO, 6.0) == neutral,
-				"Returning to the centre did not restore the exact original soundfield.")
+				difference += neutral[frame].distance_squared_to(near_inner[frame])
+			_check(difference < 1e-6 * _energy(neutral).length(), "The warp jumped at the inner radius.")
 
 	var scene := (load(DEMO) as PackedScene).instantiate()
 	root.add_child(scene)
@@ -265,16 +278,42 @@ func _run() -> void:
 	higher_yaw.value = 0
 	autoplay_player.scene_anchor = reopened as Node3D
 	autoplay_player.translation_enabled = true
-	autoplay_player.translation_rolloff_db = 0.0
+	autoplay_player.translation_inner_radius = 2.0
+	autoplay_player.translation_outer_radius = 8.0
 	var camera := reopened.get_node("Camera3D") as Camera3D
 	_check(autoplay_player.play(), "Could not start the soundfield translation demo.")
 	capture.clear_buffer()
-	camera.position = Vector3.RIGHT * autoplay_player.scene_radius * 4.0
+	camera.position = Vector3.RIGHT * autoplay_player.translation_outer_radius
 	var translated_left := _energy(await _capture_first_burst(capture))
 	print("Live translation ear energies: ", translated_left)
 	_check(translated_left.x > 2.0 * translated_left.y and translated_left.y > 0.001,
 		"The first burst did not move left when the camera moved right without turning.")
 	autoplay_player.stop()
+
+	autoplay_player.radius_attenuation_enabled = true
+	autoplay_player.attenuation_inner_radius = 4.0
+	autoplay_player.attenuation_outer_radius = 12.0
+	# Keep these test positions inside the original soundfield while the gain changes.
+	autoplay_player.translation_inner_radius = 14.0
+	autoplay_player.translation_outer_radius = 20.0
+	for distance in [4.0, 8.0, 12.0, 4.0]:
+		await create_timer(0.08).timeout
+		camera.position = Vector3.RIGHT * distance
+		_check(autoplay_player.play(), "Could not start the radius attenuation demo.")
+		capture.clear_buffer()
+		var energy := _energy(await _capture_first_burst(capture))
+		var output := autoplay_player.get_child(0) as AudioStreamPlayer
+		var expected_gain: float = {4.0: 1.0, 8.0: 0.5, 12.0: 0.0}[distance]
+		_check(is_equal_approx(output.volume_linear, db_to_linear(autoplay_player.gain_db) * expected_gain),
+			"Wrong attenuation envelope at distance %s." % distance)
+		if expected_gain == 0.0:
+			_check(energy == Vector2.ZERO and autoplay_player.is_playing(),
+				"The outer radius should be silent while playback continues.")
+		else:
+			_check(energy.x > 0.01 and energy.y > 0.01,
+				"Playback at distance %s was unexpectedly quiet or translated." % distance)
+		autoplay_player.stop()
+
 	reopened.queue_free()
 	await create_timer(0.08).timeout
 

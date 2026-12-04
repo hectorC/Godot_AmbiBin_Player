@@ -6,7 +6,13 @@ Input files must be 48 kHz ambiX WAVs (ACN/SN3D), with 4, 9, 16, 25, or 36 chann
 
 To use custom HRIRs, import a SimpleFreeFieldHRIR `.sofa` file and assign it to **SOFA HRIR** in the player's **SAF Decoding** group. Start or restart playback to apply decoder changes.
 
-For position-dependent perspective, enable **Soundfield Translation > Translation Enabled** and assign a `Node3D` to **Scene Anchor**. **Scene Radius** sets the assumed source distance, and **Translation Rolloff dB** controls the level change per doubling of distance. Move the listener camera to hear the effect. At the anchor, the original soundfield passes through to the decoder.
+Assign a `Node3D` to **Soundfield Translation > Scene Anchor** to define the centre for both effects. Enable **Translation Enabled**. Inside **Translation Inner Radius**, the soundfield stays unchanged. Between the inner and outer radii, the field narrows toward the anchor. At and beyond **Translation Outer Radius**, the full field is focused toward the anchor.
+
+Enable **Show Translation Radii** to see the two spheres in the editor or running scene. Cyan marks the inner radius, and violet marks the outer radius. Set a nonzero radius to see its outline.
+
+Under **Distance Attenuation**, enable **Radius Attenuation Enabled** for a smooth volume fade between **Attenuation Inner Radius** and **Attenuation Outer Radius**. Playback is at **Gain dB** inside and silent at or beyond the outer limit. Each radius pair is measured independently in Godot units.
+
+Enable **Show Attenuation Radii** to see the distance fade boundaries in the editor and running scene. Green marks the inner radius, and orange marks the outer radius. The attenuation and translation previews can be used together.
 
 [Project source and support](https://github.com/hectorC/Godot_AmbiBin_Player)
 

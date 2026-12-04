@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <numeric>
 #include <stdexcept>
 
 namespace ambi {
@@ -20,6 +21,13 @@ namespace {
 
 constexpr auto directions = std::size(__Tdesign_degree_21_dirs_deg);
 constexpr double radians = std::numbers::pi / 180.0;
+
+std::array<float, 2> spherical_angles(const std::array<double, 3>& direction)
+{
+    const auto [x, y, z] = direction;
+    return {static_cast<float>(std::atan2(y, x) / radians),
+            static_cast<float>(std::atan2(z, std::hypot(x, y)) / radians)};
+}
 
 struct Sphere {
     std::array<std::array<double, 3>, directions> points{};
@@ -54,48 +62,78 @@ struct Sphere {
 
 } // namespace
 
-SoundfieldMatrix make_soundfield_translation(int order, const std::array<double, 3>& offset, float rolloff_db)
+SoundfieldMatrix make_soundfield_translation(int order, const std::array<double, 3>& direction, float strength)
 {
-    if (order < min_order || order > max_order || !std::isfinite(rolloff_db) ||
-        !std::all_of(offset.begin(), offset.end(), [](double value) { return std::isfinite(value); })) {
+    if (order < min_order || order > max_order || !std::isfinite(strength) ||
+        !std::all_of(direction.begin(), direction.end(), [](double value) { return std::isfinite(value); })) {
         throw std::invalid_argument("Invalid soundfield translation parameters.");
     }
     SoundfieldMatrix result;
-    if (offset == std::array<double, 3>{}) {
+    const auto length = std::hypot(direction[0], direction[1], direction[2]);
+    if (strength <= 0.0f || length == 0.0) {
         return result;
     }
 
     static const Sphere sphere;
     // Godot world coordinates to Ambisonic forward, left, up.
-    const std::array listener{-offset[2], -offset[0], offset[1]};
-    const double exponent = std::clamp(rolloff_db, 0.0f, 12.0f) / (20.0 * std::log10(2.0));
-    std::array<float, directions * 2> angles{};
-    std::array<float, directions> gain{}, focus{};
-    for (std::size_t i = 0; i < directions; ++i) {
-        const auto x = sphere.points[i][0] - listener[0];
-        const auto y = sphere.points[i][1] - listener[1];
-        const auto z = sphere.points[i][2] - listener[2];
-        const auto horizontal = std::hypot(x, y);
-        const auto distance = std::hypot(horizontal, z);
-        angles[2 * i] = static_cast<float>(std::atan2(y, x) / radians);
-        angles[2 * i + 1] = static_cast<float>(std::atan2(z, horizontal) / radians);
-        gain[i] = static_cast<float>(std::pow(std::max(distance, 0.5), -exponent));
-        // Broaden a virtual source as the listener passes it to avoid a direction flip.
-        const auto t = std::min(distance / 0.25, 1.0);
-        focus[i] = static_cast<float>(t * t * (3.0 - 2.0 * t));
+    const std::array axis{-direction[2] / length, -direction[0] / length, direction[1] / length};
+    const auto channels = static_cast<int>(channel_count(order));
+    auto axis_angles = spherical_angles(axis);
+    std::array<float, max_ambisonic_channels> axis_sh{};
+    getRSH(order, axis_angles.data(), 1, axis_sh.data());
+    result.identity = false;
+    if (strength >= 1.0f) {
+        // With every direction coincident, only the summed (omnidirectional) input remains.
+        for (int row = 0; row < channels; ++row) {
+            result.coefficients[row * channels] = axis_sh[row] / sphere.to_n3d[row];
+        }
+        return result;
     }
 
-    const auto channels = static_cast<int>(channel_count(order));
+    const double spread = 1.0 - strength;
+    std::array<float, directions * 2> angles{};
+    std::array<float, directions> rear_cap{};
+    std::array<std::array<float, directions>, max_order + 1> ring_sh{};
+    for (std::size_t i = 0; i < directions; ++i) {
+        const auto& point = sphere.points[i];
+        const auto alignment = std::inner_product(point.begin(), point.end(), axis.begin(), 0.0);
+        const std::array tangent{point[0] - alignment * axis[0], point[1] - alignment * axis[1],
+                                 point[2] - alignment * axis[2]};
+        const auto sine = std::hypot(tangent[0], tangent[1], tangent[2]);
+        const auto angle = spread * std::atan2(sine, alignment);
+        const auto along_axis = std::cos(angle);
+        const auto across_axis = sine > 1e-12 ? std::sin(angle) / sine : 0.0;
+        const auto warped_angles = spherical_angles({along_axis * axis[0] + across_axis * tangent[0],
+                                                      along_axis * axis[1] + across_axis * tangent[1],
+                                                      along_axis * axis[2] + across_axis * tangent[2]});
+        angles[2 * i] = warped_angles[0];
+        angles[2 * i + 1] = warped_angles[1];
+
+        // Opposite the anchor there is no unique shortest path around the sphere.
+        // Fade to the azimuthal average of the compressed ring near that pole.
+        const double rear_cap_sine = 0.06 * strength;
+        if (alignment < 0.0 && sine < rear_cap_sine) {
+            const auto t = 1.0 - sine / rear_cap_sine;
+            rear_cap[i] = static_cast<float>(t * t * (3.0 - 2.0 * t));
+            ring_sh[0][i] = 1.0f;
+            ring_sh[1][i] = static_cast<float>(along_axis);
+            for (int degree = 2; degree <= order; ++degree) {
+                ring_sh[degree][i] = static_cast<float>(
+                    ((2 * degree - 1) * along_axis * ring_sh[degree - 1][i] -
+                     (degree - 1) * ring_sh[degree - 2][i]) / degree);
+            }
+        }
+    }
+
     std::array<float, max_ambisonic_channels * directions> warped{};
     getRSH(order, angles.data(), static_cast<int>(directions), warped.data());
     for (int degree = 0; degree <= order; ++degree) {
         for (int channel = degree * degree; channel < (degree + 1) * (degree + 1); ++channel) {
             for (std::size_t i = 0; i < directions; ++i) {
-                warped[channel * directions + i] *= gain[i] / sphere.to_n3d[channel];
+                auto& value = warped[channel * directions + i];
+                value = std::lerp(value, axis_sh[channel] * ring_sh[degree][i], rear_cap[i]) /
+                        sphere.to_n3d[channel];
             }
-        }
-        for (std::size_t i = 0; i < directions; ++i) {
-            gain[i] *= focus[i];
         }
     }
     // Project onto the spherical grid, move its directions, then re-encode.
@@ -103,7 +141,6 @@ SoundfieldMatrix make_soundfield_translation(int order, const std::array<double,
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, channels, channels, static_cast<int>(directions),
                 1.0f, warped.data(), static_cast<int>(directions), sphere.projection.data(),
                 static_cast<int>(directions), 0.0f, result.coefficients.data(), channels);
-    result.identity = false;
     return result;
 }
 

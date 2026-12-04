@@ -32,9 +32,18 @@ The scene references the imported resource, so it can travel with the project. K
 
 ## Soundfield translation
 
-Enable **Translation Enabled** in the player's **Soundfield Translation** group. Assign a `Node3D` at the recording centre to **Scene Anchor**, and set **Scene Radius** to the assumed source distance in Godot units. The listener camera's world position steers the perspective, and its orientation controls where the listener faces. **Translation Rolloff dB** sets the broadband level change per doubling of virtual source distance. Set it to zero to hear the direction changes alone.
+Assign a `Node3D` at the recording centre to **Scene Anchor** in the player's **Soundfield Translation** group. Both radius pairs use the camera's distance from that anchor in Godot units.
 
-Try it in the demo by assigning the scene root as the anchor, enabling translation, and moving the camera from outside the radius back toward the centre. Turn on **Loop** to hear the same directional bursts as the perspective changes. At the anchor, the original field passes through to the decoder. The transform assumes a spherical arrangement of sources and approximates their apparent directions and levels. [Kentgens and Jax, *Translation of a Higher-Order Ambisonics Sound Scene by Space Warping*](https://www.iks.rwth-aachen.de/publikationen/publications-detail//kentgens20a/)
+- Under **Soundfield Translation**, turn on **Translation Enabled**. Up to **Translation Inner Radius**, the original soundfield is preserved. Between **Translation Inner Radius** and **Translation Outer Radius**, the field progressively narrows toward the anchor. At and beyond the outer radius, all directions converge toward the anchor.
+- Under **Distance Attenuation**, turn on **Radius Attenuation Enabled**. Up to **Attenuation Inner Radius**, playback stays at **Gain dB**. From there to **Attenuation Outer Radius**, the volume fades smoothly to silence. Playback keeps advancing while silent.
+
+Set each outer radius greater than its inner radius for a smooth transition. Equal radii switch at the boundary. **Distance Attenuation** is the separate control for distance-based volume.
+
+Enable **Show Translation Radii** to see wireframe spheres in the 3D editor and during playback. Cyan marks **Translation Inner Radius**, and violet marks **Translation Outer Radius**. A zero-radius sphere has no visible outline.
+
+Turn on **Distance Attenuation > Show Attenuation Radii** to see the volume boundaries. Green marks the inner radius, and orange marks the outer radius. You can show both sets of spheres at once.
+
+Try it in the demo by assigning the scene root as the anchor, enabling translation, and moving the camera toward the centre. Turn on **Loop** to hear the same directional bursts as their apparent directions spread back out.
 
 ## Standalone renderer
 

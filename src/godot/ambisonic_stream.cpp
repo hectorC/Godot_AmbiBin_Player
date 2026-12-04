@@ -392,19 +392,20 @@ public:
         }
     }
 
-    void set_soundfield_translation(const Vector3& offset, float rolloff_db)
+    void set_soundfield_translation(const Vector3& toward_anchor, float strength)
     {
-        if (!audio_ || !offset.is_finite() || !std::isfinite(rolloff_db)) {
+        if (!audio_ || !toward_anchor.is_finite() || !std::isfinite(strength)) {
             return;
         }
-        const auto rolloff = offset == Vector3{} ? 0.0f : std::clamp(rolloff_db, 0.0f, 12.0f);
-        if (offset == translation_offset_ && rolloff == translation_rolloff_) {
+        const auto amount = toward_anchor == Vector3{} ? 0.0f : std::clamp(strength, 0.0f, 1.0f);
+        const auto direction = amount == 0.0f ? Vector3{} : toward_anchor.normalized();
+        if (direction == translation_direction_ && amount == translation_strength_) {
             return;
         }
-        const auto matrix = make_soundfield_translation(audio_->order, {offset.x, offset.y, offset.z}, rolloff);
+        const auto matrix = make_soundfield_translation(audio_->order, {direction.x, direction.y, direction.z}, amount);
         controls_->translation.publish(matrix, audio_->channels.size());
-        translation_offset_ = offset;
-        translation_rolloff_ = rolloff;
+        translation_direction_ = direction;
+        translation_strength_ = amount;
     }
 
     double _get_length() const override
@@ -439,7 +440,7 @@ protected:
         ClassDB::bind_method(D_METHOD("configure_decoder", "order", "method", "max_re", "diffuse_covariance",
                                       "truncation_eq", "preprocessing", "sofa"), &AmbisonicStream::configure_decoder);
         ClassDB::bind_method(D_METHOD("set_listener_basis", "basis"), &AmbisonicStream::set_listener_basis);
-        ClassDB::bind_method(D_METHOD("set_soundfield_translation", "offset_in_radii", "rolloff_db"),
+        ClassDB::bind_method(D_METHOD("set_soundfield_translation", "toward_anchor", "strength"),
                              &AmbisonicStream::set_soundfield_translation);
     }
 
@@ -447,8 +448,8 @@ private:
     std::shared_ptr<const AmbisonicAudio> audio_;
     std::shared_ptr<PlaybackControls> controls_ = std::make_shared<PlaybackControls>();
     DecoderConfiguration configuration_;
-    Vector3 translation_offset_;
-    float translation_rolloff_ = 0.0f;
+    Vector3 translation_direction_;
+    float translation_strength_ = 0.0f;
     mutable std::unique_ptr<AmbisonicDecoder> prepared_decoder_;
 };
 

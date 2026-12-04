@@ -12,10 +12,10 @@ struct SoundfieldMatrix {
     std::array<float, max_ambisonic_channels * max_ambisonic_channels> coefficients{};
 };
 
-// Listener displacement from the scene centre, in scene radii and Godot world axes.
+// Focus toward the scene centre, in Godot world axes, with a strength from 0 to 1.
 // Call on the scene thread. The matrix maps ACN/SN3D to ACN/SN3D at the same order.
-[[nodiscard]] SoundfieldMatrix make_soundfield_translation(int order, const std::array<double, 3>& offset,
-                                                          float rolloff_db);
+[[nodiscard]] SoundfieldMatrix make_soundfield_translation(int order, const std::array<double, 3>& direction,
+                                                          float strength);
 
 // Audio-thread operation on preallocated planar blocks. Identity aliases the input.
 [[nodiscard]] const float* translate_soundfield(const SoundfieldMatrix& matrix, std::size_t channels,
