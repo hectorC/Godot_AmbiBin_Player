@@ -472,7 +472,7 @@ public:
             audio_ = std::make_shared<const AmbisonicAudio>(
                 read_ambisonic_wav({bytes.ptr(), static_cast<std::size_t>(bytes.size())}));
             prepared_decoder_.reset();
-            set_soundfield_translation({}, 0.0f);
+            set_perspective_translation({}, 1.0, 1.0f);
             return {};
         } catch (const std::exception& error) {
             return String::utf8(error.what());
@@ -559,42 +559,24 @@ public:
         }
     }
 
-    void set_soundfield_translation(const Vector3& toward_anchor, float strength)
+    void set_perspective_translation(const Vector3& toward_anchor, double reference_radius, float fade)
     {
-        if (!audio_ || !toward_anchor.is_finite() || !std::isfinite(strength)) {
+        if (!audio_ || !toward_anchor.is_finite() || !std::isfinite(reference_radius) ||
+            !std::isfinite(fade)) {
             return;
         }
-        const auto amount = toward_anchor == Vector3{} ? 0.0f : std::clamp(strength, 0.0f, 1.0f);
-        const auto direction = amount == 0.0f ? Vector3{} : toward_anchor.normalized();
-        if (!perspective_translation_ && direction == translation_direction_ && amount == translation_strength_) {
+        const auto gain = std::clamp(fade, 0.0f, 1.0f);
+        const auto offset = gain > 0.0f ? std::array<double, 3>{toward_anchor.x, toward_anchor.y, toward_anchor.z}
+                                        : std::array<double, 3>{};
+        const auto radius = offset == std::array<double, 3>{} ? 1.0 : std::max(reference_radius, 0.01);
+        if (offset == perspective_offset_ && radius == perspective_radius_ && gain == perspective_fade_) {
             return;
         }
-        const auto matrix = make_soundfield_translation(audio_->order, {direction.x, direction.y, direction.z}, amount);
-        controls_->translation.publish(matrix, audio_->channels.size());
-        translation_direction_ = direction;
-        translation_strength_ = amount;
-        perspective_translation_ = false;
-    }
-
-    void set_perspective_translation(const Vector3& toward_anchor, double reference_radius)
-    {
-        if (!audio_) {
-            return;
-        }
-        if (!toward_anchor.is_finite() || toward_anchor == Vector3{} ||
-            !std::isfinite(reference_radius) || reference_radius < 0.01) {
-            set_soundfield_translation({}, 0.0f);
-            return;
-        }
-        const std::array offset{toward_anchor.x / reference_radius, toward_anchor.y / reference_radius,
-                                toward_anchor.z / reference_radius};
-        if (perspective_translation_ && offset == perspective_offset_) {
-            return;
-        }
-        const auto matrix = make_perspective_translation(audio_->order, offset);
+        const auto matrix = make_perspective_translation(audio_->order, offset, radius, gain);
         controls_->translation.publish(matrix, audio_->channels.size());
         perspective_offset_ = offset;
-        perspective_translation_ = true;
+        perspective_radius_ = radius;
+        perspective_fade_ = gain;
     }
 
     double _get_length() const override
@@ -632,9 +614,7 @@ protected:
         ClassDB::bind_method(D_METHOD("configure_decoder", "order", "method", "max_re", "diffuse_covariance",
                                       "truncation_eq", "preprocessing", "sofa"), &AmbisonicStream::configure_decoder);
         ClassDB::bind_method(D_METHOD("set_listener_basis", "basis"), &AmbisonicStream::set_listener_basis);
-        ClassDB::bind_method(D_METHOD("set_soundfield_translation", "toward_anchor", "strength"),
-                             &AmbisonicStream::set_soundfield_translation);
-        ClassDB::bind_method(D_METHOD("set_perspective_translation", "toward_anchor", "reference_radius"),
+        ClassDB::bind_method(D_METHOD("set_perspective_translation", "toward_anchor", "reference_radius", "fade"),
                              &AmbisonicStream::set_perspective_translation);
     }
 
@@ -642,10 +622,9 @@ private:
     std::shared_ptr<const AmbisonicAudio> audio_;
     std::shared_ptr<PlaybackControls> controls_ = std::make_shared<PlaybackControls>();
     DecoderConfiguration configuration_;
-    Vector3 translation_direction_;
-    float translation_strength_ = 0.0f;
     std::array<double, 3> perspective_offset_{};
-    bool perspective_translation_ = false;
+    double perspective_radius_ = 1.0;
+    float perspective_fade_ = 1.0f;
     std::array<double, 4> air_parameters_{};
     std::optional<AirAbsorptionDesigner> air_designer_;
     mutable std::unique_ptr<AmbisonicDecoder> prepared_decoder_;

@@ -6,10 +6,9 @@ extends Node
 signal finished
 signal playback_error(message: String)
 
-const RADIUS_PREVIEW_COLORS := [Color("#58e3ff"), Color("#f290ff"), Color("#a6f275"), Color("#ffac56")]
+const RADIUS_PREVIEW_COLORS := [Color("#a6f275"), Color("#ffac56")]
 const RADIUS_PREVIEW_SEGMENTS := 64
-
-enum TranslationMode { TWO_RADIUS_FOCUS, AMBIX_MOVE }
+const MIN_REFERENCE_RADIUS := 0.01
 
 @export_file("*.wav") var audio_file: String
 @export var listener: Camera3D
@@ -23,7 +22,7 @@ enum TranslationMode { TWO_RADIUS_FOCUS, AMBIX_MOVE }
 	set(value):
 		gain_db = value
 		if is_instance_valid(_player):
-			_apply_gain()
+			_player.volume_db = value
 
 @export_group("SAF Decoding")
 ## Auto uses the WAV's detected order. A lower order drops the higher bands.
@@ -39,37 +38,20 @@ var hrir_preprocessing := 1
 ## Leave empty for the bundled KEMAR HRIRs. Assign an imported SOFA resource to use custom HRIRs.
 @export var sofa_hrir: SofaHrir
 
-@export_group("Soundfield Translation")
-## Change the soundfield perspective using the camera's position relative to Scene Anchor.
-@export var translation_enabled := false
-## Two-Radius Focus narrows the field. Ambix Move moves the viewpoint within a reference sphere.
-@export_enum("Two-Radius Focus", "Ambix Move") var translation_mode: int = TranslationMode.TWO_RADIUS_FOCUS
-## World position of the recording centre. Its orientation and scale are ignored.
-@export var scene_anchor: Node3D
-## In Two-Radius Focus, preserve the original directions inside this distance.
-@export_range(0.0, 100.0, 0.01, "or_greater") var translation_inner_radius := 2.0
-## In Two-Radius Focus, converge all directions at and beyond this distance.
-@export_range(0.0, 100.0, 0.01, "or_greater") var translation_outer_radius := 8.0
-## In Ambix Move, the assumed distance from Scene Anchor to the virtual soundfield points.
-@export_range(0.01, 100.0, 0.01, "or_greater") var move_reference_radius := 1.0
-## Show the selected mode's radii in the editor and running scene.
-@export var show_translation_radii := false:
-	set(value):
-		show_translation_radii = value
-		_update_preview_processing()
-
-@export_group("Distance Attenuation")
-## Apply distance attenuation around Scene Anchor.
+@export_group("Radial Distance Attenuation")
+## Fade to silence between the radii and apply any enabled distance filters.
 @export var radius_attenuation_enabled := false
-## Apply free-field spreading and air absorption beyond the inner radius.
+## World position of the recording centre. Assign an anchor to enable Move-style translation.
+@export var scene_anchor: Node3D
+## Use distance-based air absorption during the fade.
 @export var physical_distance_attenuation := false
-## Inside this distance, playback is at the level set by Gain dB.
-@export_range(0.0, 100.0, 0.01, "or_greater") var attenuation_inner_radius := 5.0
-## Fade to silence at this distance in the standard radius mode.
+## Reference sphere for Move-style perspective and start of the distance fade.
+@export_range(0.01, 100.0, 0.01, "or_greater") var attenuation_inner_radius := 5.0
+## Distance from Scene Anchor at which the soundfield reaches silence.
 @export_range(0.0, 100.0, 0.01, "or_greater") var attenuation_outer_radius := 15.0
-## Gradually reduce treble between the radii in the standard radius mode.
+## Reduce treble through the fade when physical air absorption is off.
 @export var high_frequency_rolloff_enabled := false
-## Show attenuation boundaries in the editor and while running. Physical mode shows the inner boundary.
+## Show the reference sphere and the outer edge of the fade.
 @export var show_attenuation_radii := false:
 	set(value):
 		show_attenuation_radii = value
@@ -96,20 +78,19 @@ var _player: AudioStreamPlayer
 var _stream: AmbisonicStream
 var _loaded_path := ""
 var _last_basis := Basis.IDENTITY
-var _distance_gain := 1.0
 var _radius_preview: MeshInstance3D
-var _preview_radii := -Vector4.ONE
+var _preview_radii := -Vector2.ONE
 
 
 func _ready() -> void:
-	set_process(_shows_radius_preview())
+	set_process(show_attenuation_radii)
 	if Engine.is_editor_hint():
 		return
 	_stream = AmbisonicStream.new()
 	_stream.set_loop(loop)
 	_player = AudioStreamPlayer.new()
 	_player.stream = _stream
-	_apply_gain()
+	_player.volume_db = gain_db
 	_player.finished.connect(func(): finished.emit())
 	add_child(_player)
 	if autoplay:
@@ -153,7 +134,7 @@ func play() -> bool:
 func stop() -> void:
 	if is_instance_valid(_player):
 		_player.stop()
-	set_process(_shows_radius_preview())
+	set_process(show_attenuation_radii)
 
 
 func restart() -> bool:
@@ -166,26 +147,20 @@ func is_playing() -> bool:
 
 
 func _process(_delta: float) -> void:
-	var show_preview := _shows_radius_preview()
-	if show_preview:
+	if show_attenuation_radii:
 		_update_radius_preview()
 	if is_playing():
 		_update_listener()
-	elif not show_preview:
+	elif not show_attenuation_radii:
 		set_process(false)
-
-
-func _shows_radius_preview() -> bool:
-	return show_translation_radii or show_attenuation_radii
 
 
 func _update_preview_processing() -> void:
 	if not is_node_ready():
 		return
-	var show_preview := _shows_radius_preview()
-	if not show_preview and is_instance_valid(_radius_preview):
+	if not show_attenuation_radii and is_instance_valid(_radius_preview):
 		_radius_preview.hide()
-	set_process(show_preview or is_playing())
+	set_process(show_attenuation_radii or is_playing())
 
 
 func _update_radius_preview() -> void:
@@ -194,21 +169,7 @@ func _update_radius_preview() -> void:
 			_radius_preview.hide()
 		return
 
-	var radii := Vector4.ZERO
-	if show_translation_radii:
-		if translation_mode == TranslationMode.AMBIX_MOVE:
-			radii.x = move_reference_radius
-		else:
-			radii.x = translation_inner_radius
-			radii.y = translation_outer_radius
-	if show_attenuation_radii:
-		radii.z = attenuation_inner_radius
-		if not physical_distance_attenuation:
-			radii.w = attenuation_outer_radius
-	for i in range(RADIUS_PREVIEW_COLORS.size()):
-		if not is_finite(radii[i]) or radii[i] < 0.0:
-			radii[i] = 0.0
-
+	var radii := _attenuation_radii()
 	if not is_instance_valid(_radius_preview):
 		_radius_preview = MeshInstance3D.new()
 		_radius_preview.name = "RadiusPreview"
@@ -220,17 +181,14 @@ func _update_radius_preview() -> void:
 		material.vertex_color_is_srgb = true
 		_radius_preview.material_override = material
 		add_child(_radius_preview, false, Node.INTERNAL_MODE_BACK)
-		_preview_radii = -Vector4.ONE
+		_preview_radii = -Vector2.ONE
 
 	if radii != _preview_radii:
 		var mesh := ImmediateMesh.new()
-		# An empty mesh represents coincident zero-radius boundaries without drawing a point.
-		if radii != Vector4.ZERO:
-			mesh.surface_begin(Mesh.PRIMITIVE_LINES)
-			for i in range(RADIUS_PREVIEW_COLORS.size()):
-				if radii[i] > 0.0:
-					_draw_radius_sphere(mesh, radii[i], i)
-			mesh.surface_end()
+		mesh.surface_begin(Mesh.PRIMITIVE_LINES)
+		for i in range(RADIUS_PREVIEW_COLORS.size()):
+			_draw_radius_sphere(mesh, radii[i], i)
+		mesh.surface_end()
 		_radius_preview.mesh = mesh
 		_preview_radii = radii
 	_radius_preview.global_position = scene_anchor.global_position
@@ -266,57 +224,44 @@ func _update_listener() -> void:
 
 
 func _update_distance_effects(camera: Camera3D) -> void:
-	var distance_gain := 1.0
+	var radii := _attenuation_radii()
+	var fade := 1.0
 	var air_path_metres := 0.0
 	var toward_anchor := Vector3.ZERO
-	var strength := 0.0
-	var use_move := translation_enabled and translation_mode == TranslationMode.AMBIX_MOVE
-	if (translation_enabled or radius_attenuation_enabled) \
-			and is_instance_valid(scene_anchor) and scene_anchor.is_inside_tree() \
+	if is_instance_valid(scene_anchor) and scene_anchor.is_inside_tree() \
 			and camera != null and camera.is_inside_tree():
-		toward_anchor = scene_anchor.global_position - camera.global_position
-		var distance := toward_anchor.length()
+		var offset := scene_anchor.global_position - camera.global_position
+		var distance := offset.length()
 		if is_finite(distance):
+			toward_anchor = offset
 			if radius_attenuation_enabled:
-				if physical_distance_attenuation:
+				fade = 1.0 - _radius_blend(distance, radii.x, radii.y)
+				if physical_distance_attenuation and fade > 0.0:
 					var metres := clampf(metres_per_unit, 0.001, 1000.0) if is_finite(metres_per_unit) else 1.0
-					var inner := attenuation_inner_radius if is_finite(attenuation_inner_radius) else 0.0
-					var reference_metres := inner * metres if inner > 0.0 else 0.01
-					var distance_metres := distance * metres
-					if distance_metres > reference_metres:
-						distance_gain = reference_metres / distance_metres
-						air_path_metres = distance_metres - reference_metres
-				else:
-					distance_gain = 1.0 - _radius_blend(distance, attenuation_inner_radius, attenuation_outer_radius)
-			if translation_enabled and not use_move:
-				strength = _radius_blend(distance, translation_inner_radius, translation_outer_radius)
+					air_path_metres = maxf(distance - radii.x, 0.0) * metres
 
-	if use_move:
-		_stream.set_perspective_translation(toward_anchor, move_reference_radius)
-	else:
-		_stream.set_soundfield_translation(toward_anchor if strength > 0.0 else Vector3.ZERO, strength)
+	_stream.set_perspective_translation(toward_anchor, radii.x, fade)
 	var rolloff := 0.0
-	if not physical_distance_attenuation and high_frequency_rolloff_enabled and distance_gain > 0.0:
-		rolloff = 1.0 - distance_gain
+	if not physical_distance_attenuation and high_frequency_rolloff_enabled and fade > 0.0:
+		rolloff = 1.0 - fade
 	_stream.set_distance_rolloff(rolloff)
 	_stream.set_air_absorption(air_path_metres, air_temperature_c, air_relative_humidity, air_pressure_kpa)
-	if distance_gain != _distance_gain:
-		_distance_gain = distance_gain
-		_apply_gain()
 
 
-func _apply_gain() -> void:
-	_player.volume_linear = db_to_linear(gain_db) * _distance_gain
+func _attenuation_radii() -> Vector2:
+	var inner := MIN_REFERENCE_RADIUS
+	if is_finite(attenuation_inner_radius):
+		inner = maxf(inner, attenuation_inner_radius)
+	var outer := maxf(attenuation_outer_radius, inner) if is_finite(attenuation_outer_radius) else inner
+	return Vector2(inner, outer)
 
 
 func _radius_blend(distance: float, inner_radius: float, outer_radius: float) -> float:
-	var inner := maxf(inner_radius, 0.0) if is_finite(inner_radius) else 0.0
-	var outer := maxf(outer_radius, inner) if is_finite(outer_radius) else inner
-	if distance >= outer:
+	if distance >= outer_radius:
 		return 1.0
-	if distance <= inner:
+	if distance <= inner_radius:
 		return 0.0
-	return smoothstep(0.0, 1.0, (distance - inner) / (outer - inner))
+	return smoothstep(0.0, 1.0, (distance - inner_radius) / (outer_radius - inner_radius))
 
 
 func _fail(message: String) -> bool:
