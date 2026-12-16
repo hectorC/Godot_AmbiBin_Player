@@ -17,6 +17,10 @@ struct SoundfieldMatrix {
 [[nodiscard]] SoundfieldMatrix make_soundfield_translation(int order, const std::array<double, 3>& direction,
                                                           float strength);
 
+// Move the listening position relative to the unit sampling sphere. The offset
+// points from the listener toward the sphere centre, in Godot world axes.
+[[nodiscard]] SoundfieldMatrix make_perspective_translation(int order, const std::array<double, 3>& toward_centre);
+
 // Audio-thread operation on preallocated planar blocks. Identity aliases the input.
 [[nodiscard]] const float* translate_soundfield(const SoundfieldMatrix& matrix, std::size_t channels,
                                                 std::size_t frames, const float* input, float* output) noexcept;

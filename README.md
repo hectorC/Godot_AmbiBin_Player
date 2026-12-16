@@ -34,16 +34,21 @@ The scene references the imported resource, so it can travel with the project. K
 
 Assign a `Node3D` at the recording centre to **Scene Anchor** in the player's **Soundfield Translation** group. Both radius pairs use the camera's distance from that anchor in Godot units.
 
-- Under **Soundfield Translation**, turn on **Translation Enabled**. Up to **Translation Inner Radius**, the original soundfield is preserved. Between **Translation Inner Radius** and **Translation Outer Radius**, the field progressively narrows toward the anchor. At and beyond the outer radius, all directions converge toward the anchor.
+- Under **Soundfield Translation**, turn on **Translation Enabled**. **Two-Radius Focus** preserves the original field inside **Translation Inner Radius**, progressively narrows it through the transition, and focuses it toward the anchor at and beyond **Translation Outer Radius**.
+- **Ambix Move** uses the camera's position within or around a virtual sphere. **Move Reference Radius** sets the sphere size in Godot units, so smaller values make the same camera motion more pronounced. Each virtual direction gets its own inverse-distance gain. The player caps the gain and broadens the direction when the camera passes extremely close to a virtual point. [Ambix Move DSP](https://github.com/kronihias/ambix/blob/35579b933bbc74969122e732b960f1fe3c2d9599/ambix_move/Source/PluginProcessor.cpp#L687-L738)
 - Under **Distance Attenuation**, turn on **Radius Attenuation Enabled**. Up to **Attenuation Inner Radius**, playback stays at **Gain dB**. From there to **Attenuation Outer Radius**, the volume fades smoothly to silence. Playback keeps advancing while silent.
 
 Set each outer radius greater than its inner radius for a smooth transition. Equal radii switch at the boundary. **Distance Attenuation** is the separate control for distance-based volume.
 
-Enable **Show Translation Radii** to see wireframe spheres in the 3D editor and during playback. Cyan marks **Translation Inner Radius**, and violet marks **Translation Outer Radius**. A zero-radius sphere has no visible outline.
+With **Radius Attenuation Enabled**, turn on **High Frequency Rolloff Enabled** to reduce treble as the camera moves through the volume fade. The stereo output is unfiltered inside the inner radius. Treble darkens through the fade, and the outer radius is silent. The translation radii affect direction independently.
 
-Turn on **Distance Attenuation > Show Attenuation Radii** to see the volume boundaries. Green marks the inner radius, and orange marks the outer radius. You can show both sets of spheres at once.
+Turn on **Physical Distance Attenuation** to use spherical spreading and air absorption beyond the inner radius. The inner radius is the 0 dB reference. Each doubling of distance from the anchor reduces the level by about 6 dB before air absorption, and the outer radius is unused. The **Physical Model** settings describe scene scale, temperature, humidity and pressure. A zero inner radius uses a 1 cm reference to keep the gain finite. The filter approximates the ISO curve for the entire decoded soundfield using the anchor as the effective source. [ISO 9613-1](https://www.iso.org/standard/17426.html)
 
-Try it in the demo by assigning the scene root as the anchor, enabling translation, and moving the camera toward the centre. Turn on **Loop** to hear the same directional bursts as their apparent directions spread back out.
+Enable **Show Translation Radii** to see wireframe spheres in the 3D editor and during playback. Cyan and violet mark the inner and outer boundaries in **Two-Radius Focus**. In **Ambix Move**, cyan marks the reference sphere.
+
+Turn on **Distance Attenuation > Show Attenuation Radii** to see the volume boundaries. Green marks the inner radius, and orange marks the outer radius in the standard mode. You can show both the attenuation and translation spheres at once.
+
+To compare the modes, assign the scene root as the anchor and run the demo with **Loop** enabled. Move the camera and switch **Translation Mode** on the player in the **Remote** Inspector. Turn off **Radius Attenuation Enabled** to hear the translation algorithms on their own.
 
 ## Standalone renderer
 

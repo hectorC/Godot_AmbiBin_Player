@@ -60,6 +60,27 @@ struct Sphere {
     }
 };
 
+const Sphere& sampling_sphere()
+{
+    static const Sphere sphere;
+    return sphere;
+}
+
+using GridHarmonics = std::array<float, max_ambisonic_channels * directions>;
+
+SoundfieldMatrix reproject_soundfield(int order, const GridHarmonics& warped, const Sphere& sphere)
+{
+    const auto channels = static_cast<int>(channel_count(order));
+    SoundfieldMatrix result;
+    result.identity = false;
+    // Project onto the spherical grid, move its directions, then re-encode.
+    // The two basis matrices account for SAF's N3D and our input/output SN3D.
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, channels, channels, static_cast<int>(directions),
+                1.0f, warped.data(), static_cast<int>(directions), sphere.projection.data(),
+                static_cast<int>(directions), 0.0f, result.coefficients.data(), channels);
+    return result;
+}
+
 } // namespace
 
 SoundfieldMatrix make_soundfield_translation(int order, const std::array<double, 3>& direction, float strength)
@@ -74,7 +95,7 @@ SoundfieldMatrix make_soundfield_translation(int order, const std::array<double,
         return result;
     }
 
-    static const Sphere sphere;
+    const auto& sphere = sampling_sphere();
     // Godot world coordinates to Ambisonic forward, left, up.
     const std::array axis{-direction[2] / length, -direction[0] / length, direction[1] / length};
     const auto channels = static_cast<int>(channel_count(order));
@@ -125,7 +146,7 @@ SoundfieldMatrix make_soundfield_translation(int order, const std::array<double,
         }
     }
 
-    std::array<float, max_ambisonic_channels * directions> warped{};
+    GridHarmonics warped{};
     getRSH(order, angles.data(), static_cast<int>(directions), warped.data());
     for (int degree = 0; degree <= order; ++degree) {
         for (int channel = degree * degree; channel < (degree + 1) * (degree + 1); ++channel) {
@@ -136,12 +157,51 @@ SoundfieldMatrix make_soundfield_translation(int order, const std::array<double,
             }
         }
     }
-    // Project onto the spherical grid, move its directions, then re-encode.
-    // The two basis matrices account for SAF's N3D and our input/output SN3D.
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, channels, channels, static_cast<int>(directions),
-                1.0f, warped.data(), static_cast<int>(directions), sphere.projection.data(),
-                static_cast<int>(directions), 0.0f, result.coefficients.data(), channels);
-    return result;
+    return reproject_soundfield(order, warped, sphere);
+}
+
+SoundfieldMatrix make_perspective_translation(int order, const std::array<double, 3>& toward_centre)
+{
+    if (order < min_order || order > max_order ||
+        !std::all_of(toward_centre.begin(), toward_centre.end(), [](double value) { return std::isfinite(value); })) {
+        throw std::invalid_argument("Invalid perspective translation parameters.");
+    }
+    if (toward_centre == std::array<double, 3>{}) {
+        return {};
+    }
+
+    const auto& sphere = sampling_sphere();
+    const std::array offset{-toward_centre[2], -toward_centre[0], toward_centre[1]};
+    std::array<float, directions * 2> angles{};
+    std::array<float, directions> gains{}, focus{};
+    constexpr double near_distance = 0.1; // In reference radii.
+    for (std::size_t i = 0; i < directions; ++i) {
+        const auto& point = sphere.points[i];
+        const std::array relative{point[0] + offset[0], point[1] + offset[1], point[2] + offset[2]};
+        const auto distance = std::hypot(relative[0], relative[1], relative[2]);
+        const auto arrival = spherical_angles(relative);
+        angles[2 * i] = arrival[0];
+        angles[2 * i + 1] = arrival[1];
+        gains[i] = static_cast<float>(1.0 / std::max(distance, near_distance));
+
+        // Broaden the point near coincidence so crossing it cannot flip a sharp image.
+        const auto t = std::min(distance / near_distance, 1.0);
+        focus[i] = static_cast<float>(t * t * (3.0 - 2.0 * t));
+    }
+
+    GridHarmonics warped{};
+    getRSH(order, angles.data(), static_cast<int>(directions), warped.data());
+    for (int degree = 0; degree <= order; ++degree) {
+        for (int channel = degree * degree; channel < (degree + 1) * (degree + 1); ++channel) {
+            for (std::size_t i = 0; i < directions; ++i) {
+                warped[channel * directions + i] *= gains[i] / sphere.to_n3d[channel];
+            }
+        }
+        for (std::size_t i = 0; i < directions; ++i) {
+            gains[i] *= focus[i];
+        }
+    }
+    return reproject_soundfield(order, warped, sphere);
 }
 
 const float* translate_soundfield(const SoundfieldMatrix& matrix, std::size_t channels, std::size_t frames,

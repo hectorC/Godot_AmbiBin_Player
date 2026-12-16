@@ -1,3 +1,4 @@
+#include "air_absorption.h"
 #include "ambisonic_decoder.h"
 #include "soundfield_translation.h"
 #include "wav_io.h"
@@ -14,6 +15,9 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numbers>
+#include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -21,6 +25,9 @@ namespace ambi {
 namespace {
 
 using namespace godot;
+
+constexpr float distance_rolloff_hz = 3500.0f;
+constexpr float distance_rolloff_db = 18.0f;
 
 class SofaHrir : public Resource {
     GDCLASS(SofaHrir, Resource)
@@ -97,9 +104,53 @@ struct TranslationControl {
     }
 };
 
+struct AirAbsorptionControl {
+    struct Filter {
+        bool active = false;
+        AirAbsorptionImpulse impulse{};
+    };
+
+    std::atomic<uint64_t> revision{0};
+    std::atomic<bool> active{false};
+    std::array<std::atomic<float>, air_absorption_taps> impulse{};
+
+    void publish(const AirAbsorptionImpulse* filter) noexcept
+    {
+        revision.fetch_add(1);
+        active.store(filter != nullptr);
+        if (filter) {
+            for (std::size_t tap = 0; tap < impulse.size(); ++tap) {
+                impulse[tap].store((*filter)[tap]);
+            }
+        }
+        revision.fetch_add(1);
+    }
+
+    bool read(Filter& filter, uint64_t& applied) const noexcept
+    {
+        const auto before = revision.load();
+        if ((before & 1) || before == applied) {
+            return false;
+        }
+        filter.active = active.load();
+        if (filter.active) {
+            for (std::size_t tap = 0; tap < impulse.size(); ++tap) {
+                filter.impulse[tap] = impulse[tap].load();
+            }
+        }
+        if (revision.load() != before) {
+            return false;
+        }
+        applied = before;
+        return true;
+    }
+};
+
 struct PlaybackControls {
     std::atomic<bool> loop{false};
+    std::atomic<float> high_frequency_cut{0.0f};
     TranslationControl translation;
+    AirAbsorptionControl air_absorption;
 
     // One scene-thread writer, any number of playback readers. A racing reader
     // keeps its last pose for this block instead of retrying on the audio thread.
@@ -178,6 +229,16 @@ public:
         applied_translation_ = 0;
         translation_.identity = true;
         first_block_ = true;
+        rolloff_cut_ = controls_->high_frequency_cut.load();
+        rolloff_input_.fill(0.0f);
+        rolloff_low_band_.fill(0.0f);
+        air_filter_.active = false;
+        applied_air_filter_ = 0;
+        if (controls_->air_absorption.read(next_air_filter_, applied_air_filter_)) {
+            air_filter_ = next_air_filter_;
+        }
+        air_history_ = {};
+        air_history_head_ = 0;
         const auto frame_count = audio_->channels.front().size();
         cursor_ = static_cast<std::size_t>(std::clamp(from_pos * sample_rate, 0.0,
                                                       static_cast<double>(frame_count)));
@@ -227,6 +288,64 @@ protected:
     static void _bind_methods() {}
 
 private:
+    void apply_distance_rolloff() noexcept
+    {
+        const auto target = controls_->high_frequency_cut.load();
+        if (target == 0.0f && rolloff_cut_ == 0.0f) {
+            for (std::size_t ear = 0; ear < stereo_channels; ++ear) {
+                rolloff_input_[ear] = rolloff_low_band_[ear] = output_[ear][block_size_ - 1];
+            }
+            return;
+        }
+
+        // Filter the decoded ears identically, ramping across the block on pose changes.
+        const auto cut_step = (target - rolloff_cut_) / static_cast<float>(block_size_);
+        for (std::size_t ear = 0; ear < stereo_channels; ++ear) {
+            auto previous = rolloff_input_[ear];
+            auto low = rolloff_low_band_[ear];
+            auto* samples = output_[ear];
+            for (std::size_t frame = 0; frame < block_size_; ++frame) {
+                const auto input = samples[frame];
+                // Bilinear one-pole low-pass. The complementary band receives the cut.
+                low += rolloff_coefficient_ * (input + previous - 2.0f * low);
+                previous = input;
+                const auto cut = rolloff_cut_ + cut_step * static_cast<float>(frame + 1);
+                samples[frame] = input + cut * (low - input);
+            }
+            rolloff_input_[ear] = previous;
+            rolloff_low_band_[ear] = std::abs(low) < 1e-20f ? 0.0f : low;
+        }
+        rolloff_cut_ = target;
+    }
+
+    void apply_air_absorption() noexcept
+    {
+        const bool changed = controls_->air_absorption.read(next_air_filter_, applied_air_filter_);
+        const bool ramp = changed && (air_filter_.active || next_air_filter_.active);
+        const auto step = 1.0f / static_cast<float>(block_size_);
+        for (std::size_t frame = 0; frame < block_size_; ++frame) {
+            air_history_head_ = (air_history_head_ + air_absorption_taps - 1) % air_absorption_taps;
+            const auto blend = static_cast<float>(frame + 1) * step;
+            for (std::size_t ear = 0; ear < stereo_channels; ++ear) {
+                auto& sample = output_[ear][frame];
+                auto* history = air_history_[ear].data() + air_history_head_;
+                // Keep a contiguous convolution window even when the ring wraps.
+                history[0] = history[air_absorption_taps] = sample;
+                if (air_filter_.active || ramp) {
+                    const auto convolve = [history, sample](const AirAbsorptionControl::Filter& filter) {
+                        return filter.active ? std::inner_product(filter.impulse.begin(), filter.impulse.end(),
+                                                                  history, 0.0f) : sample;
+                    };
+                    const auto current = convolve(air_filter_);
+                    sample = ramp ? std::lerp(current, convolve(next_air_filter_), blend) : current;
+                }
+            }
+        }
+        if (changed) {
+            air_filter_ = next_air_filter_;
+        }
+    }
+
     const float* translate_block() noexcept
     {
         const auto channels = input_.size();
@@ -296,6 +415,8 @@ private:
         }
         controls_->apply_pose(*decoder_, applied_pose_);
         decoder_->process(input_, output_);
+        apply_distance_rolloff();
+        apply_air_absorption();
         return true;
     }
 
@@ -312,6 +433,16 @@ private:
     uint64_t applied_pose_ = 0;
     uint64_t applied_translation_ = 0;
     SoundfieldMatrix translation_, next_translation_;
+    const float rolloff_coefficient_ = [] {
+        const auto k = std::tan(std::numbers::pi_v<float> * distance_rolloff_hz / sample_rate);
+        return k / (1.0f + k);
+    }();
+    std::array<float, stereo_channels> rolloff_input_{}, rolloff_low_band_{};
+    float rolloff_cut_ = 0.0f;
+    AirAbsorptionControl::Filter air_filter_, next_air_filter_;
+    std::array<std::array<float, 2 * air_absorption_taps>, stereo_channels> air_history_{};
+    std::size_t air_history_head_ = 0;
+    uint64_t applied_air_filter_ = 0;
     bool first_block_ = true;
     bool started_ = false;
     std::atomic<int32_t> loop_count_{0};
@@ -349,6 +480,42 @@ public:
     }
 
     void set_loop(bool loop) { controls_->loop.store(loop); }
+    void set_distance_rolloff(float amount)
+    {
+        if (std::isfinite(amount)) {
+            const auto loss = distance_rolloff_db * std::clamp(amount, 0.0f, 1.0f);
+            controls_->high_frequency_cut.store(1.0f - std::pow(10.0f, -loss / 20.0f));
+        }
+    }
+
+    void set_air_absorption(double metres, double temperature, double humidity, double pressure)
+    {
+        if (!std::isfinite(metres) || metres <= 0.0 || !std::isfinite(temperature) ||
+            !std::isfinite(humidity) || !std::isfinite(pressure)) {
+            if (air_parameters_[0] > 0.0) {
+                controls_->air_absorption.publish(nullptr);
+                air_parameters_ = {};
+            }
+            return;
+        }
+        const AirConditions air{std::clamp(temperature, -20.0, 50.0), std::clamp(humidity, 10.0, 100.0),
+                                std::clamp(pressure, 70.0, 110.0)};
+        const std::array requested{metres, air.temperature_c, air.relative_humidity, air.pressure_kpa};
+        if (requested == air_parameters_) {
+            return;
+        }
+        air_parameters_ = requested;
+        try {
+            if (!air_designer_) {
+                air_designer_.emplace();
+            }
+            const auto impulse = air_designer_->design(metres, air);
+            controls_->air_absorption.publish(&impulse);
+        } catch (const std::exception& error) {
+            controls_->air_absorption.publish(nullptr);
+            UtilityFunctions::push_error(error.what());
+        }
+    }
     int get_ambisonic_order() const { return audio_ ? audio_->order : 0; }
 
     String configure_decoder(int order, int method, bool max_re, bool diffuse_covariance,
@@ -399,13 +566,35 @@ public:
         }
         const auto amount = toward_anchor == Vector3{} ? 0.0f : std::clamp(strength, 0.0f, 1.0f);
         const auto direction = amount == 0.0f ? Vector3{} : toward_anchor.normalized();
-        if (direction == translation_direction_ && amount == translation_strength_) {
+        if (!perspective_translation_ && direction == translation_direction_ && amount == translation_strength_) {
             return;
         }
         const auto matrix = make_soundfield_translation(audio_->order, {direction.x, direction.y, direction.z}, amount);
         controls_->translation.publish(matrix, audio_->channels.size());
         translation_direction_ = direction;
         translation_strength_ = amount;
+        perspective_translation_ = false;
+    }
+
+    void set_perspective_translation(const Vector3& toward_anchor, double reference_radius)
+    {
+        if (!audio_) {
+            return;
+        }
+        if (!toward_anchor.is_finite() || toward_anchor == Vector3{} ||
+            !std::isfinite(reference_radius) || reference_radius < 0.01) {
+            set_soundfield_translation({}, 0.0f);
+            return;
+        }
+        const std::array offset{toward_anchor.x / reference_radius, toward_anchor.y / reference_radius,
+                                toward_anchor.z / reference_radius};
+        if (perspective_translation_ && offset == perspective_offset_) {
+            return;
+        }
+        const auto matrix = make_perspective_translation(audio_->order, offset);
+        controls_->translation.publish(matrix, audio_->channels.size());
+        perspective_offset_ = offset;
+        perspective_translation_ = true;
     }
 
     double _get_length() const override
@@ -436,12 +625,17 @@ protected:
     {
         ClassDB::bind_method(D_METHOD("load_file", "path"), &AmbisonicStream::load_file);
         ClassDB::bind_method(D_METHOD("set_loop", "enabled"), &AmbisonicStream::set_loop);
+        ClassDB::bind_method(D_METHOD("set_distance_rolloff", "amount"), &AmbisonicStream::set_distance_rolloff);
+        ClassDB::bind_method(D_METHOD("set_air_absorption", "metres", "temperature_c", "relative_humidity", "pressure_kpa"),
+                             &AmbisonicStream::set_air_absorption);
         ClassDB::bind_method(D_METHOD("get_ambisonic_order"), &AmbisonicStream::get_ambisonic_order);
         ClassDB::bind_method(D_METHOD("configure_decoder", "order", "method", "max_re", "diffuse_covariance",
                                       "truncation_eq", "preprocessing", "sofa"), &AmbisonicStream::configure_decoder);
         ClassDB::bind_method(D_METHOD("set_listener_basis", "basis"), &AmbisonicStream::set_listener_basis);
         ClassDB::bind_method(D_METHOD("set_soundfield_translation", "toward_anchor", "strength"),
                              &AmbisonicStream::set_soundfield_translation);
+        ClassDB::bind_method(D_METHOD("set_perspective_translation", "toward_anchor", "reference_radius"),
+                             &AmbisonicStream::set_perspective_translation);
     }
 
 private:
@@ -450,6 +644,10 @@ private:
     DecoderConfiguration configuration_;
     Vector3 translation_direction_;
     float translation_strength_ = 0.0f;
+    std::array<double, 3> perspective_offset_{};
+    bool perspective_translation_ = false;
+    std::array<double, 4> air_parameters_{};
+    std::optional<AirAbsorptionDesigner> air_designer_;
     mutable std::unique_ptr<AmbisonicDecoder> prepared_decoder_;
 };
 

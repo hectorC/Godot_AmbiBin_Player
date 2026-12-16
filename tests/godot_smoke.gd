@@ -24,6 +24,17 @@ func _energy(frames: PackedVector2Array) -> Vector2:
 	return result
 
 
+func _frequency_power(frames: PackedVector2Array, frequency_hz: float) -> float:
+	var coefficient := 2.0 * cos(TAU * frequency_hz / AudioServer.get_mix_rate())
+	var previous := 0.0
+	var older := 0.0
+	for frame in frames:
+		var current := frame.x + coefficient * previous - older
+		older = previous
+		previous = current
+	return previous * previous + older * older - coefficient * previous * older
+
+
 func _capture_first_burst(capture: AudioEffectCapture) -> PackedVector2Array:
 	var frames := int(AudioServer.get_mix_rate() * 0.38)
 	var deadline := Time.get_ticks_msec() + 3000
@@ -94,6 +105,10 @@ func _mix_decoder_settings(stream: AmbisonicStream, method: int, max_re: bool,
 
 func _mix_translation(stream: AmbisonicStream, toward_anchor: Vector3, strength: float) -> PackedVector2Array:
 	stream.set_soundfield_translation(toward_anchor, strength)
+	return _mix_translation_playback(stream)
+
+
+func _mix_translation_playback(stream: AmbisonicStream) -> PackedVector2Array:
 	var playback := stream.instantiate_playback()
 	if playback == null:
 		_check(false, "Could not instantiate translation test playback.")
@@ -204,6 +219,19 @@ func _run() -> void:
 			for frame in range(neutral.size()):
 				difference += neutral[frame].distance_squared_to(near_inner[frame])
 			_check(difference < 1e-6 * _energy(neutral).length(), "The warp jumped at the inner radius.")
+			higher.set_perspective_translation(Vector3.RIGHT * 0.5, 1.0)
+			var move := _mix_translation_playback(higher)
+			var move_front := _energy(move.slice(0, 14500))
+			var move_left := _energy(move.slice(18000, 32500))
+			var dry_left := _energy(neutral.slice(18000, 32500))
+			_check(move_front.is_finite() and move_left.is_finite() and move_front.y > move_front.x * 1.2 and
+				move_left.x > move_left.y * 2.0 and move_left.x > dry_left.x * 1.3,
+				"Ambix Move should turn the front burst right and keep the nearer left burst prominent.")
+			print("Ambix Move front and nearby left burst energies: ", move_front, " and ", move_left)
+			higher.set_perspective_translation(Vector3.RIGHT, 2.0)
+			_check(_mix_translation_playback(higher) == move, "Ambix Move should follow the offset-to-radius ratio.")
+			higher.set_perspective_translation(Vector3.ZERO, 1.0)
+			_check(_mix_translation_playback(higher) == neutral, "Ambix Move should be neutral at the scene anchor.")
 
 	var scene := (load(DEMO) as PackedScene).instantiate()
 	root.add_child(scene)
@@ -290,18 +318,34 @@ func _run() -> void:
 		"The first burst did not move left when the camera moved right without turning.")
 	autoplay_player.stop()
 
+	await create_timer(0.08).timeout
+	camera.position = Vector3.LEFT * 0.5
+	_check(autoplay_player.play(), "Could not start playback before switching translation modes.")
+	capture.clear_buffer()
+	autoplay_player.translation_mode = AmbisonicPlayer.TranslationMode.AMBIX_MOVE
+	var live_move := _energy(await _capture_first_burst(capture))
+	_check(live_move.is_finite() and live_move.y > live_move.x * 1.2 and live_move.x > 0.001,
+		"Ambix Move did not update while playing inside the two-radius mode's inner radius.")
+	autoplay_player.stop()
+	autoplay_player.translation_mode = AmbisonicPlayer.TranslationMode.TWO_RADIUS_FOCUS
+
+	autoplay_player.audio_file = FIXTURE
 	autoplay_player.radius_attenuation_enabled = true
 	autoplay_player.attenuation_inner_radius = 4.0
 	autoplay_player.attenuation_outer_radius = 12.0
 	# Keep these test positions inside the original soundfield while the gain changes.
 	autoplay_player.translation_inner_radius = 14.0
 	autoplay_player.translation_outer_radius = 20.0
-	for distance in [4.0, 8.0, 12.0, 4.0]:
+	var unfiltered_spectrum: Dictionary[float, Vector2] = {}
+	for scenario in [Vector2(4.0, 0.0), Vector2(8.0, 0.0), Vector2(8.0, 1.0), Vector2(12.0, 1.0), Vector2(4.0, 1.0)]:
+		var distance: float = scenario.x
+		autoplay_player.high_frequency_rolloff_enabled = scenario.y > 0.0
 		await create_timer(0.08).timeout
 		camera.position = Vector3.RIGHT * distance
 		_check(autoplay_player.play(), "Could not start the radius attenuation demo.")
 		capture.clear_buffer()
-		var energy := _energy(await _capture_first_burst(capture))
+		var frames := await _capture_first_burst(capture)
+		var energy := _energy(frames)
 		var output := autoplay_player.get_child(0) as AudioStreamPlayer
 		var expected_gain: float = {4.0: 1.0, 8.0: 0.5, 12.0: 0.0}[distance]
 		_check(is_equal_approx(output.volume_linear, db_to_linear(autoplay_player.gain_db) * expected_gain),
@@ -312,6 +356,49 @@ func _run() -> void:
 		else:
 			_check(energy.x > 0.01 and energy.y > 0.01,
 				"Playback at distance %s was unexpectedly quiet or translated." % distance)
+			var spectrum := Vector2(_frequency_power(frames, 1000.0), _frequency_power(frames, 12000.0))
+			if not autoplay_player.high_frequency_rolloff_enabled:
+				unfiltered_spectrum[distance] = spectrum
+			else:
+				var reference: Vector2 = unfiltered_spectrum[distance]
+				_check(reference.x > 1e-8 and reference.y > 1e-8, "The rolloff test needs broadband input.")
+				var power_ratio := spectrum / reference
+				if distance == 4.0:
+					_check(power_ratio.distance_to(Vector2.ONE) < 0.05,
+						"Rolloff altered the signal at the inner attenuation radius.")
+				else:
+					_check(power_ratio.x > 0.75 and power_ratio.y < 0.55,
+						"Within the fade, rolloff should cut highs while preserving lows: " + str(power_ratio))
+					print("Distance rolloff power ratios (1 kHz and 12 kHz): ", power_ratio)
+		autoplay_player.stop()
+
+	autoplay_player.translation_enabled = false
+	autoplay_player.physical_distance_attenuation = true
+	# A larger scene scale gives a measurable air path in a small test scene.
+	autoplay_player.metres_per_unit = 25.0
+	var dry_spectrum := Vector2.ZERO
+	for distance in [4.0, 8.0, 16.0, 4.0]:
+		await create_timer(0.08).timeout
+		camera.position = Vector3.RIGHT * distance
+		_check(autoplay_player.play(), "Could not start physical attenuation playback.")
+		capture.clear_buffer()
+		var frames := await _capture_first_burst(capture)
+		var output := autoplay_player.get_child(0) as AudioStreamPlayer
+		var spreading: float = 4.0 / distance
+		_check(is_equal_approx(output.volume_linear, db_to_linear(autoplay_player.gain_db) * spreading),
+			"Physical distance gain did not follow inverse distance at %s." % distance)
+		var spectrum := Vector2(_frequency_power(frames, 1000.0), _frequency_power(frames, 10000.0))
+		if dry_spectrum == Vector2.ZERO:
+			dry_spectrum = spectrum
+			_check(dry_spectrum.x > 1e-8 and dry_spectrum.y > 1e-8, "Physical rolloff needs broadband input.")
+		else:
+			var ratio := spectrum / (dry_spectrum * spreading * spreading)
+			_check(ratio.is_finite() and ratio.x > 0.0 and ratio.y > 0.0, "Invalid air absorption spectrum.")
+			var loss := -10.0 / log(10.0) * Vector2(log(ratio.x), log(ratio.y))
+			# ISO 9613-1 at 20 °C, 50% relative humidity and 101.325 kPa.
+			var expected_loss: Vector2 = Vector2(0.466, 15.88) * ((distance - 4.0) / 4.0)
+			_check(loss.distance_to(expected_loss) < 0.6, "Air absorption differs from the reference: " + str(loss))
+			print("Physical air losses at %s units (1 kHz and 10 kHz): %s dB" % [distance, loss])
 		autoplay_player.stop()
 
 	reopened.queue_free()

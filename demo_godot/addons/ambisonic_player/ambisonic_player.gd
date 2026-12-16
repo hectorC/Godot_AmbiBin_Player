@@ -9,6 +9,8 @@ signal playback_error(message: String)
 const RADIUS_PREVIEW_COLORS := [Color("#58e3ff"), Color("#f290ff"), Color("#a6f275"), Color("#ffac56")]
 const RADIUS_PREVIEW_SEGMENTS := 64
 
+enum TranslationMode { TWO_RADIUS_FOCUS, AMBIX_MOVE }
+
 @export_file("*.wav") var audio_file: String
 @export var listener: Camera3D
 @export var autoplay := false
@@ -38,32 +40,47 @@ var hrir_preprocessing := 1
 @export var sofa_hrir: SofaHrir
 
 @export_group("Soundfield Translation")
-## Narrow the soundfield toward Scene Anchor as the camera moves outward.
+## Change the soundfield perspective using the camera's position relative to Scene Anchor.
 @export var translation_enabled := false
+## Two-Radius Focus narrows the field. Ambix Move moves the viewpoint within a reference sphere.
+@export_enum("Two-Radius Focus", "Ambix Move") var translation_mode: int = TranslationMode.TWO_RADIUS_FOCUS
 ## World position of the recording centre. Its orientation and scale are ignored.
 @export var scene_anchor: Node3D
-## Inside this distance from Scene Anchor, the original directions are preserved.
+## In Two-Radius Focus, preserve the original directions inside this distance.
 @export_range(0.0, 100.0, 0.01, "or_greater") var translation_inner_radius := 2.0
-## At and beyond this distance, all directions are focused toward Scene Anchor.
+## In Two-Radius Focus, converge all directions at and beyond this distance.
 @export_range(0.0, 100.0, 0.01, "or_greater") var translation_outer_radius := 8.0
-## Show the two radii in the editor and while running. Cyan is inner, violet is outer.
+## In Ambix Move, the assumed distance from Scene Anchor to the virtual soundfield points.
+@export_range(0.01, 100.0, 0.01, "or_greater") var move_reference_radius := 1.0
+## Show the selected mode's radii in the editor and running scene.
 @export var show_translation_radii := false:
 	set(value):
 		show_translation_radii = value
 		_update_preview_processing()
 
 @export_group("Distance Attenuation")
-## Apply the inner/outer volume fade around Scene Anchor.
+## Apply distance attenuation around Scene Anchor.
 @export var radius_attenuation_enabled := false
+## Apply free-field spreading and air absorption beyond the inner radius.
+@export var physical_distance_attenuation := false
 ## Inside this distance, playback is at the level set by Gain dB.
 @export_range(0.0, 100.0, 0.01, "or_greater") var attenuation_inner_radius := 5.0
-## At and beyond this distance, playback is silent.
+## Fade to silence at this distance in the standard radius mode.
 @export_range(0.0, 100.0, 0.01, "or_greater") var attenuation_outer_radius := 15.0
-## Show the attenuation radii in the editor and while running. Green is inner, orange is outer.
+## Gradually reduce treble between the radii in the standard radius mode.
+@export var high_frequency_rolloff_enabled := false
+## Show attenuation boundaries in the editor and while running. Physical mode shows the inner boundary.
 @export var show_attenuation_radii := false:
 	set(value):
 		show_attenuation_radii = value
 		_update_preview_processing()
+
+@export_subgroup("Physical Model")
+## Number of metres represented by one Godot unit.
+@export_range(0.001, 1000.0, 0.001) var metres_per_unit := 1.0
+@export_range(-20.0, 50.0, 0.1, "suffix:°C") var air_temperature_c := 20.0
+@export_range(10.0, 100.0, 0.1, "suffix:%") var air_relative_humidity := 50.0
+@export_range(70.0, 110.0, 0.001, "suffix:kPa") var air_pressure_kpa := 101.325
 
 var playback_position: float:
 	get:
@@ -179,11 +196,15 @@ func _update_radius_preview() -> void:
 
 	var radii := Vector4.ZERO
 	if show_translation_radii:
-		radii.x = translation_inner_radius
-		radii.y = translation_outer_radius
+		if translation_mode == TranslationMode.AMBIX_MOVE:
+			radii.x = move_reference_radius
+		else:
+			radii.x = translation_inner_radius
+			radii.y = translation_outer_radius
 	if show_attenuation_radii:
 		radii.z = attenuation_inner_radius
-		radii.w = attenuation_outer_radius
+		if not physical_distance_attenuation:
+			radii.w = attenuation_outer_radius
 	for i in range(RADIUS_PREVIEW_COLORS.size()):
 		if not is_finite(radii[i]) or radii[i] < 0.0:
 			radii[i] = 0.0
@@ -246,8 +267,10 @@ func _update_listener() -> void:
 
 func _update_distance_effects(camera: Camera3D) -> void:
 	var distance_gain := 1.0
+	var air_path_metres := 0.0
 	var toward_anchor := Vector3.ZERO
 	var strength := 0.0
+	var use_move := translation_enabled and translation_mode == TranslationMode.AMBIX_MOVE
 	if (translation_enabled or radius_attenuation_enabled) \
 			and is_instance_valid(scene_anchor) and scene_anchor.is_inside_tree() \
 			and camera != null and camera.is_inside_tree():
@@ -255,11 +278,28 @@ func _update_distance_effects(camera: Camera3D) -> void:
 		var distance := toward_anchor.length()
 		if is_finite(distance):
 			if radius_attenuation_enabled:
-				distance_gain = 1.0 - _radius_blend(distance, attenuation_inner_radius, attenuation_outer_radius)
-			if translation_enabled:
+				if physical_distance_attenuation:
+					var metres := clampf(metres_per_unit, 0.001, 1000.0) if is_finite(metres_per_unit) else 1.0
+					var inner := attenuation_inner_radius if is_finite(attenuation_inner_radius) else 0.0
+					var reference_metres := inner * metres if inner > 0.0 else 0.01
+					var distance_metres := distance * metres
+					if distance_metres > reference_metres:
+						distance_gain = reference_metres / distance_metres
+						air_path_metres = distance_metres - reference_metres
+				else:
+					distance_gain = 1.0 - _radius_blend(distance, attenuation_inner_radius, attenuation_outer_radius)
+			if translation_enabled and not use_move:
 				strength = _radius_blend(distance, translation_inner_radius, translation_outer_radius)
 
-	_stream.set_soundfield_translation(toward_anchor if strength > 0.0 else Vector3.ZERO, strength)
+	if use_move:
+		_stream.set_perspective_translation(toward_anchor, move_reference_radius)
+	else:
+		_stream.set_soundfield_translation(toward_anchor if strength > 0.0 else Vector3.ZERO, strength)
+	var rolloff := 0.0
+	if not physical_distance_attenuation and high_frequency_rolloff_enabled and distance_gain > 0.0:
+		rolloff = 1.0 - distance_gain
+	_stream.set_distance_rolloff(rolloff)
+	_stream.set_air_absorption(air_path_metres, air_temperature_c, air_relative_humidity, air_pressure_kpa)
 	if distance_gain != _distance_gain:
 		_distance_gain = distance_gain
 		_apply_gain()
